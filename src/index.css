@@ -215,3 +215,27 @@ body {
     animation-duration: 0.01ms !important;
   }
 }
+/* The routing strip stays compact while the editor is in use. */
+.pf-desk { color:var(--pf-ink); background:var(--pf-panel); padding:10px 14px; border-radius:16px; margin-bottom:12px; font-size:13px; font-weight:650; }
+.pf-strip, .pf-channel { display:flex; flex-wrap:wrap; gap:7px; align-items:center; }
+.pf-strip + .pf-strip, .pf-channel, .pf-desk p + .pf-strip { margin-top:12px; }
+.pf-desk p { color:var(--pf-ink-2); margin:7px 0; font-size:12px; font-weight:500; }
+.pf-desk button,.pf-strip input:not([hidden]) { background:var(--pf-raised); padding:8px 12px; min-height:38px; border-radius:9px; box-shadow:inset 0 0 0 1px var(--pf-line-strong); }
+.pf-desk button { cursor:pointer; }
+.pf-desk button:hover, .pf-desk :focus-visible { outline:2px solid #ed8c46; outline-offset:1px; }
+.pf-desk button[aria-pressed=true],.pf-desk .pf-bounce { background:#ff914e; color:#211008; }
+.pf-desk button:disabled { opacity:.55; cursor:default; }
+.pf-clock { margin-right:auto; font:600 12px ui-monospace,monospace; color:var(--pf-ink-2); }
+.pf-channel { display:grid; grid-template-columns:minmax(0,1.3fr) auto auto repeat(2,minmax(0,1fr)) auto; }
+.pf-channel label { font-variant-numeric:tabular-nums; min-width:0; padding:0 6px; }
+.pf-channel input { display:block; width:100%; min-height:24px; cursor:pointer; }
+.pf-strip input:not([hidden]) { min-width:0; flex:1 1 160px; }
+@media(max-width:720px) {
+  .pf-channel { grid-template-columns:minmax(0,1fr) auto auto auto; }
+  .pf-channel label { grid-column:span 2; grid-row:2; }
+  .pf-desk button { padding:7px; min-height:42px; }
+  .pf-strip > * { flex:auto; }
+  .pf-strip input:not([hidden]) { flex-basis:100%; }
+  .pf-clock { text-align:center; }
+  .pf-desk { padding:9px; }
+}

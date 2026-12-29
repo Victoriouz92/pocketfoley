@@ -21,7 +21,17 @@ projects, including games, videos, podcasts and streams. Credit to VV Labs is
 appreciated but not required. This permission covers exported sounds, not the
 PocketFoley application or its source code.
 
+## Studio · Mixer (0.2.0)
+
+- Set level and pan per track. Mute takes priority over Solo. The shared room stays stereo. Restart playback to hear edits immediately.
+- Save here stores one project in browser storage. Recall opens it. Save file and Open file transfer all three tracks, trims, timing, mixer and WAV settings as JSON. Links still carry only the selected patch and notes.
+- WAV output defaults to stereo 16-bit PCM at 48 kHz with peak normalization to −1 dBFS. Choose 24-bit for editing or mono for smaller files. Keep level disables normalization. Out-of-range samples are clipped.
+- Full tail includes decay. Exact loop folds the tail into the start and rounds the bar length to the nearest sample. Solo a track to export it separately. The mix automatically balances the number of active tracks, so solo files may sum differently.
+- Undo includes the mixer, timing and trim fade. Project name and export preferences stay independent of undo.
+
 ## Development
+
+Run `npm test` on Node 22.18+ for the PCM and loop tests.
 
 ```bash
 npm install

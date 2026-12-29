@@ -1,3 +1,4 @@
+import { encodeWav, defaultWav, type WavOptions } from './wav';
 // src/lib/soundEngine.ts
 // PocketFoley Procedural DSP Engine & Zero-Dependency 48kHz WAV Exporter
 // 100% Client-Side Web Audio API — Strict TypeScript (noUncheckedIndexedAccess) & 60fps Analyser Compatible
@@ -90,9 +91,16 @@ export interface PatternNote {
 }
 
 /** One layer of a multi-track mix: live-synthesized notes, or pre-rendered (trimmed) hits. */
+// Notes in one grid cell share the same timestamp.
+export function chordLevels(notes: PatternNote[]) {
+  const counts = new Map<number, number>();
+  for (const { at } of notes) counts.set(at, (counts.get(at) ?? 0) + 1);
+  return (note: PatternNote) => (note.vel ?? 1) / Math.sqrt(counts.get(note.at) ?? 1);
+}
+
 export type MixPart =
-  | { kind: 'synth'; recipe: SoundRecipe; macros: MacroValues; mod: ModRouting; notes: PatternNote[]; level?: number }
-  | { kind: 'buffer'; hits: BufferHit[]; fadeOut?: number; level?: number };
+  | { kind: 'synth'; recipe: SoundRecipe; macros: MacroValues; mod: ModRouting; notes: PatternNote[]; level?: number; pan?: number }
+  | { kind: 'buffer'; hits: BufferHit[]; fadeOut?: number; level?: number; pan?: number };
 
 /** A pre-rendered sound placed in time — used for trimmed playback and export. */
 export interface BufferHit {
@@ -2002,7 +2010,7 @@ export class PocketFoleyEngine {
         ? p.notes.map((n) => {
             const m = normalizeMacros(p.macros);
             const tail = m.space > 0.02 ? (REVERB_BUCKETS[Math.ceil(m.space * (REVERB_BUCKETS.length - 1))] ?? REVERB_BUCKETS[0]).duration : 0.05;
-            return n.at + Math.min(n.len ?? Infinity, topologyDuration(p.recipe, m, n.tempoScale)) + tail;
+            return n.at + (n.fit && n.len ? n.len : Math.min(n.len ?? Infinity, topologyDuration(p.recipe, m, n.tempoScale))) + tail;
           })
         : p.hits.map((h) => h.at + h.len),
     );
@@ -2017,13 +2025,24 @@ export class PocketFoleyEngine {
     const voices: LiveVoice[] = [];
     for (const part of parts) {
       const level = part.level ?? 1;
+      if (level <= 0) continue;
+      // Pan the direct signal. All synth tracks share a stereo room.
+      let bus = master;
+      if (part.pan) {
+        const input = ctx.createGain();
+        const balance = ctx.createStereoPanner();
+        balance.pan.value = part.pan;
+        input.connect(balance).connect(master.input);
+        bus = { ...master, input };
+      }
       if (part.kind === 'synth') {
+        const levels = chordLevels(part.notes);
         for (const n of part.notes) {
           voices.push(
-            this.renderVoice(ctx, master, part.recipe, part.macros, part.mod, {
+            this.renderVoice(ctx, bus, part.recipe, part.macros, part.mod, {
               offset: origin - ctx.currentTime - LIVE_LATENCY_SEC + n.at,
               semi: n.semi,
-              level: this.chordLevel(part.notes, n) * level,
+              level: levels(n) * level,
               gate: n.len,
               fit: n.fit,
               tempoScale: n.tempoScale,
@@ -2032,7 +2051,7 @@ export class PocketFoleyEngine {
         }
       } else {
         for (const hit of part.hits) {
-          voices.push(this.scheduleBufferHit(ctx, master.input, { ...hit, level: (hit.level ?? 1) * level }, part.fadeOut ?? 0.015, origin, bufferGain));
+          voices.push(this.scheduleBufferHit(ctx, bus.input, { ...hit, level: (hit.level ?? 1) * level }, part.fadeOut ?? 0.015, origin, bufferGain));
         }
       }
     }
@@ -2049,11 +2068,6 @@ export class PocketFoleyEngine {
     for (const v of this.liveVoices) this.releaseVoice(v, t, 0.005);
     this.liveVoices = [];
     this.liveMaster?.flush(t);
-  }
-
-  private chordLevel(notes: PatternNote[], note: PatternNote): number {
-    const together = notes.filter((n) => Math.abs(n.at - note.at) < 0.001).length;
-    return (note.vel ?? 1) / Math.sqrt(Math.max(1, together));
   }
 
   private trackVoice(voice: LiveVoice, t: number): void {
@@ -2081,11 +2095,12 @@ export class PocketFoleyEngine {
     const offlineCtx = new OfflineAudioContext(2, Math.ceil(sampleRate * total), sampleRate);
     const master = this.createMaster(offlineCtx, offlineCtx.destination);
     if (notes?.length) {
+      const levels = chordLevels(notes);
       for (const n of notes) {
         this.renderVoice(offlineCtx, master, recipe, m, mod, {
           offset: n.at,
           semi: n.semi,
-          level: this.chordLevel(notes, n),
+          level: levels(n),
           gate: n.len,
           fit: n.fit,
           tempoScale: n.tempoScale,
@@ -2120,15 +2135,15 @@ export class PocketFoleyEngine {
     return offlineCtx.startRendering();
   }
 
-  /** Normalizes and downloads an already rendered buffer as `PocketFoley_<name>_48kHz.wav`. */
+  /** Normalizes and downloads an already rendered buffer as `PocketFoley_<name>_48kHz_${format.bits}bit_${format.channels === 1 ? 'mono' : 'stereo'}.wav`. */
   /**
    * Saves the WAV. On phones and tablets that can share files, the system share sheet opens
    * instead ("Save to Files", or straight into TikTok, Instagram, CapCut…); otherwise it downloads.
    */
-  public downloadWav(buffer: AudioBuffer, name: string): void {
-    const wavBlob = this.encodeNormalizedWav(buffer);
-    const safeName = name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    const fileName = `PocketFoley_${safeName}_48kHz.wav`;
+  public downloadWav(buffer: AudioBuffer, name: string, format: WavOptions = defaultWav, loopSeconds?: number): void {
+    const wavBlob = encodeWav(buffer, format, loopSeconds);
+    const safeName = name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '') || 'sound';
+    const fileName = `PocketFoley_${safeName}_48kHz_${format.bits}bit_${format.channels === 1 ? 'mono' : 'stereo'}.wav`;
     const download = () => {
       const url = URL.createObjectURL(wavBlob);
       const anchor = document.createElement('a');
@@ -2150,66 +2165,6 @@ export class PocketFoleyEngine {
       return;
     }
     download();
-  }
-
-  /**
-   * Normalizes stereo AudioBuffer peak to -1.0 dBFS (0.891) and writes 16-bit PCM RIFF/WAVE
-   */
-  private encodeNormalizedWav(buffer: AudioBuffer): Blob {
-    const numChannels = 2;
-    const sampleRate = buffer.sampleRate;
-    const left = buffer.getChannelData(0);
-    const right = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : left;
-    const length = left.length;
-
-    // Find peak amplitude for studio normalization (-1.0 dBFS target = 0.89125)
-    let peak = 0.0001;
-    for (let i = 0; i < length; i++) {
-      const absL = Math.abs(left[i] ?? 0);
-      const absR = Math.abs(right[i] ?? 0);
-      if (absL > peak) peak = absL;
-      if (absR > peak) peak = absR;
-    }
-    const normGain = 0.89125 / peak;
-
-    const bytesPerSample = 2; // 16-bit PCM
-    const blockAlign = numChannels * bytesPerSample;
-    const dataSize = length * blockAlign;
-    const arrayBuffer = new ArrayBuffer(44 + dataSize);
-    const view = new DataView(arrayBuffer);
-
-    const writeString = (offset: number, str: string) => {
-      for (let i = 0; i < str.length; i++) {
-        view.setUint8(offset + i, str.charCodeAt(i));
-      }
-    };
-
-    // 44-Byte RIFF WAVE Header
-    writeString(0, 'RIFF');
-    view.setUint32(4, 36 + dataSize, true);
-    writeString(8, 'WAVE');
-    writeString(12, 'fmt ');
-    view.setUint32(16, 16, true); // Subchunk1Size (16 for PCM)
-    view.setUint16(20, 1, true);  // AudioFormat (1 = Linear PCM)
-    view.setUint16(22, numChannels, true);
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * blockAlign, true);
-    view.setUint16(32, blockAlign, true);
-    view.setUint16(34, 16, true); // 16-bit
-    writeString(36, 'data');
-    view.setUint32(40, dataSize, true);
-
-    // Interleave L/R channels & convert Float32 -> Int16
-    let offset = 44;
-    for (let i = 0; i < length; i++) {
-      const sL = clamp((left[i] ?? 0) * normGain, -1, 1);
-      const sR = clamp((right[i] ?? 0) * normGain, -1, 1);
-      view.setInt16(offset, sL < 0 ? sL * 0x8000 : sL * 0x7fff, true);
-      view.setInt16(offset + 2, sR < 0 ? sR * 0x8000 : sR * 0x7fff, true);
-      offset += 4;
-    }
-
-    return new Blob([arrayBuffer], { type: 'audio/wav' });
   }
 
   /**

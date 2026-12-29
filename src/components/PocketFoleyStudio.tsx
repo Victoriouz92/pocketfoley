@@ -5,6 +5,7 @@
  * with phosphor trail, SVG rotary knobs, transport deck and preset matrix.
  * Audio is delegated entirely to `soundEngine`; preset data to `presetsCatalog`.
  */
+import { defaultWav } from '../lib/wav';
 import {
   useCallback,
   useEffect,
@@ -19,6 +20,7 @@ import {
 } from 'react';
 
 import {
+  chordLevels,
   soundEngine,
   modRateHz,
   cutoffHz,
@@ -320,6 +322,7 @@ interface Trim {
 const FULL_TRIM: Trim = { start: 0, end: null };
 const MIN_TRIM_LEN = 0.02;
 const RENDER_CACHE_SIZE = 32;
+const MAX_RENDER_BYTES = 48 * 1024 * 1024;
 const TRIM_FADES = [
   { sec: 0.005, label: '5MS' },
   { sec: 0.015, label: '15MS' },
@@ -335,7 +338,7 @@ const trimRegion = (t: Trim, duration: number) => {
   return { start, len: Math.max(MIN_TRIM_LEN, end - start) };
 };
 const renderKey = (r: SoundRecipe, m: MacroValues, routing: ModRouting, semi: number) =>
-  `${r.id}|${MACRO_KEYS.map((k) => m[k].toFixed(3)).join(',')}|${routing.shape}-${routing.target}-${routing.filter}|${semi}`;
+  `${r.id}|${MACRO_KEYS.map((k) => m[k]).join(',')}|${routing.shape}-${routing.target}-${routing.filter}|${semi}`;
 
 /* Pattern tracks: each holds its own sound and notes. */
 interface Track {
@@ -347,6 +350,9 @@ interface Track {
   /** Grid resolution: 1 = 1/4 notes, 2 = 1/8, 4 = 1/16. */
   div: StepDiv;
   muted: boolean;
+  solo: boolean;
+  gain: number;
+  pan: number;
 }
 type LengthMode = 'natural' | 'cut' | 'fit';
 
@@ -382,7 +388,7 @@ const trackFor = (recipe: SoundRecipe, steps: number[][], div: StepDiv = 1): Tra
   trim: FULL_TRIM,
   steps: padSteps(steps),
   div,
-  muted: false,
+  muted: false, solo: false, gain: 1, pan: 0,
 });
 
 /** A small ready-to-play song: the current sound on the one, a beat, and kalimba chords on top. */
@@ -519,7 +525,52 @@ interface Snapshot {
   trim: Trim;
   tracks: Track[];
   activeTrack: number;
+  bpm: number;
+  beats: RollBeats;
+  lengthMode: LengthMode;
+  trimFade: number;
+  loopRoll: boolean;
 }
+function audible(tracks: Track[]) {
+  const solo = tracks.some(t => t.solo);
+  return tracks.filter(t => t.gain > 0 && !t.muted && (!solo || t.solo));
+}
+
+const PROJECT_KEY = 'pf-session-v1';
+function inRange(value: unknown, min: number, max: number): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
+}
+
+/** Only resolve built-in instruments. Rebuild every object before changing the editor. */
+function readProject(text: string) {
+  if (text.length > 65536) throw Error();
+  const data = JSON.parse(text);
+  const { name, activeTrack, beats, bpm, lengthMode, loopRoll, trimFade, wav, exactLoop } = data;
+  if (data.version !== 'PocketFoley/1' || typeof name !== 'string' || name.length > 48 ||
+      !Array.isArray(data.tracks) || data.tracks.length !== 3 || ![0, 1, 2].includes(activeTrack) ||
+      ![4, 8].includes(beats) || !inRange(bpm, 60, 200) || !Number.isInteger(bpm) ||
+      !['natural', 'fit', 'cut'].includes(lengthMode) || typeof loopRoll !== 'boolean' ||
+      !TRIM_FADES.some(f => f.sec === trimFade) || ![16, 24].includes(wav.bits) ||
+      ![1, 2].includes(wav.channels) || typeof wav.normalize !== 'boolean' || typeof exactLoop !== 'boolean') throw Error();
+
+  const tracks = data.tracks.map((t: Omit<Track, 'recipe'> & { id: string }): Track => {
+    const recipe = PRESETS_CATALOG.find(p => p.id === t.id);
+    const { steps, div, muted, solo, gain, pan, trim, mod, macros } = t;
+    if (!recipe || ![1, 2, 4].includes(div) || typeof muted !== 'boolean' || typeof solo !== 'boolean' ||
+        !inRange(gain, 0, 1.5) || !inRange(pan, -1, 1) || !inRange(trim.start, 0, 600) ||
+        (trim.end !== null && (!inRange(trim.end, 0, 600) || trim.end <= trim.start)) ||
+        !isModShape(mod.shape) || !isModTarget(mod.target) || !isFilterMode(mod.filter) ||
+        !MACRO_KEYS.every(k => inRange(macros[k], 0, 1)) ||
+        !Array.isArray(steps) || steps.length !== ROLL_MAX_CELLS ||
+        !steps.every(cell => Array.isArray(cell) && cell.length <= ROLL_MAX_NOTES &&
+          cell.every(n => Number.isInteger(n) && inRange(n, -12, 12)))) throw Error();
+    return { recipe, steps, div, muted, solo, gain, pan, macros: sanitizeMacros(macros, recipe.defaultMacros),
+      trim: { start: trim.start, end: trim.end }, mod: { shape: mod.shape, target: mod.target, filter: mod.filter } };
+  });
+  const snap: Snapshot = { ...tracks[activeTrack], activeTrack, tracks, beats, bpm, lengthMode, loopRoll, trimFade };
+  return { snap, name, exactLoop, format: { bits: wav.bits, channels: wav.channels, normalize: wav.normalize } };
+}
+
 const HISTORY_LIMIT = 80;
 /** A change is recorded once things stay still this long, so one knob drag is one undo step. */
 const HISTORY_SETTLE_MS = 400;
@@ -527,10 +578,10 @@ const HISTORY_SETTLE_MS = 400;
 /** Identity of a snapshot. The selected track is described by the editor, which it mirrors. */
 function snapshotKey(snap: Snapshot): string {
   return JSON.stringify([
-    snap.activeTrack,
+    snap.activeTrack, snap.bpm, snap.beats, snap.lengthMode, snap.trimFade, snap.loopRoll,
     snap.tracks.map((t, i) => {
       const live = i === snap.activeTrack ? snap : t;
-      return [live.recipe.id, live.macros, live.mod, live.trim, t.steps, t.div, t.muted];
+      return [live.recipe.id, live.macros, live.mod, live.trim, t.steps, t.div, t.muted, t.solo, t.gain, t.pan];
     }),
   ]);
 }
@@ -2175,8 +2226,22 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
     let promise = renderCache.current.get(key);
     if (!promise) {
       promise = soundEngine.renderOffline(r, m, routing, semi ? [{ at: 0, semi }] : undefined).then((b) => {
-        rendered.current.set(key, b);
+        if (renderCache.current.get(key) === promise) {
+          const buffers = rendered.current;
+          buffers.set(key, b);
+          let bytes = 0;
+          for (const item of buffers.values()) bytes += item.length * item.numberOfChannels * 4;
+          for (const [id, item] of buffers) {
+            if (bytes <= MAX_RENDER_BYTES || buffers.size === 1) break;
+            bytes -= item.length * item.numberOfChannels * 4;
+            buffers.delete(id);
+            renderCache.current.delete(id);
+          }
+        }
         return b;
+      }).catch((error: unknown) => {
+        if (renderCache.current.get(key) === promise) renderCache.current.delete(key);
+        throw error;
       });
       renderCache.current.set(key, promise);
       if (renderCache.current.size > RENDER_CACHE_SIZE) {
@@ -2280,6 +2345,12 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
     }
   }, [showToast]);
 
+  const [wav, setWav] = useState(defaultWav);
+  const [exactLoop, setExactLoop] = useState(false);
+  const [projectName, setProjectName] = useState('Untitled');
+  const [desk, setDesk] = useState(false);
+  const projectInput = useRef<HTMLInputElement>(null);
+
   const forge = useCallback(async () => {
     if (exportingRef.current) return;
     exportingRef.current = true;
@@ -2289,12 +2360,13 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
     const routing = modRef.current;
     try {
       const t = trimRef.current;
-      const job = isTrimmed(t)
-        ? getRender(r, m, routing).promise.then(async (b) => {
-            const trimmed = await soundEngine.renderBufferHits([{ buffer: b, at: 0, ...trimRegion(t, b.duration) }], trimFadeRef.current);
-            soundEngine.downloadWav(trimmed, `${r.name} trim`);
-          })
-        : soundEngine.exportWav(r, m, routing);
+      const fade = trimFadeRef.current;
+      const job = getRender(r, m, routing).promise.then(async (buffer) => {
+        const output = isTrimmed(t)
+          ? await soundEngine.renderBufferHits([{ buffer, at: 0, ...trimRegion(t, buffer.duration) }], fade)
+          : buffer;
+        soundEngine.downloadWav(output, r.name + (isTrimmed(t) ? ' trim' : ''), wav);
+      });
       await Promise.all([job, wait(MIN_RENDER_INDICATOR_MS)]);
       showToast(`WAV FORGED · ${r.name.toUpperCase()}${isTrimmed(t) ? ' · TRIMMED' : ''}`);
     } catch {
@@ -2303,7 +2375,7 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
       exportingRef.current = false;
       setExporting(false);
     }
-  }, [showToast]);
+  }, [showToast, getRender, wav]);
 
   const toggleLive = useCallback(() => setLiveScrub((v) => !v), []);
 
@@ -2382,12 +2454,14 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
     const { tracks: all, beats: loopBeats, bpm: tempo, lengthMode: mode } = rollState.current;
     const beatSec = 60 / tempo;
     const cellsOf = (t: Track) => t.steps.slice(0, loopBeats * t.div);
-    const playing = all.filter((t) => !t.muted && cellsOf(t).some((c) => c.length > 0));
+    const fadeOut = trimFadeRef.current;
+    const playing = audible(all).filter((t) => cellsOf(t).some((c) => c.length > 0));
     if (playing.length === 0) return null;
-    const level = Math.min(1, 1.2 / Math.sqrt(playing.length));
+    const headroom = Math.min(1, 1.2 / Math.sqrt(playing.length));
 
     const parts: MixPart[] = [];
     for (const track of playing) {
+      const level = headroom * track.gain;
       const cells = cellsOf(track);
       const count = cells.length;
       const stepSec = beatSec / track.div;
@@ -2399,7 +2473,7 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
       });
 
       if (!isTrimmed(track.trim)) {
-        parts.push({ kind: 'synth', recipe: track.recipe, macros: track.macros, mod: track.mod, notes, level });
+        parts.push({ kind: 'synth', recipe: track.recipe, macros: track.macros, mod: track.mod, notes, level, pan: track.pan });
         continue;
       }
       const semis = [...new Set(notes.map((n) => n.semi))];
@@ -2409,14 +2483,14 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
       const buffers = new Map(
         await Promise.all(semis.map(async (s) => [s, await getRender(track.recipe, track.macros, track.mod, s).promise] as const)),
       );
+      const levels = chordLevels(notes);
       const hits = notes.flatMap((n): BufferHit[] => {
         const buffer = buffers.get(n.semi);
         if (!buffer) return [];
         const region = trimRegion(track.trim, buffer.duration);
-        const together = notes.filter((o) => Math.abs(o.at - n.at) < 0.001).length;
-        return [{ buffer, at: n.at, start: region.start, len: n.len ? Math.min(region.len, n.len) : region.len, level: 1 / Math.sqrt(together) }];
+        return [{ buffer, at: n.at, start: region.start, len: n.len ? Math.min(region.len, n.len) : region.len, level: levels(n) }];
       });
-      parts.push({ kind: 'buffer', hits, fadeOut: trimFadeRef.current, level });
+      parts.push({ kind: 'buffer', hits, fadeOut, level, pan: track.pan });
     }
     return { loopSec: loopBeats * beatSec, parts };
   }, [getRender, showToast]);
@@ -2434,7 +2508,7 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
       if (token !== rollToken.current) return; // stopped while rendering
       if (!plan) {
         rollActive.current = false;
-        showToast('PATTERN EMPTY · CLICK THE GRID', 'warn');
+        showToast('NO ACTIVE NOTES · CHECK MIXER AND GRID', 'warn');
         return;
       }
       const { loopSec } = plan;
@@ -2524,19 +2598,22 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
     try {
       const plan = await buildMix();
       if (!plan) {
-        showToast('PATTERN EMPTY · CLICK THE GRID', 'warn');
+        showToast('NO ACTIVE NOTES · CHECK MIXER AND GRID', 'warn');
         return;
       }
-      const job = soundEngine.renderMix(plan.parts).then((b) => soundEngine.downloadWav(b, 'pattern'));
+      const name = projectName + (exactLoop ? ' loop' : ' mix');
+      const job = soundEngine.renderMix(plan.parts).then((b) =>
+        soundEngine.downloadWav(b, name, wav, exactLoop ? plan.loopSec : undefined),
+      );
       await Promise.all([job, wait(MIN_RENDER_INDICATOR_MS)]);
-      showToast('PATTERN EXPORTED · ALL TRACKS');
+      showToast('PATTERN EXPORTED · MIX');
     } catch {
       showToast('EXPORT FAILED · RETRY', 'error');
     } finally {
       exportingRef.current = false;
       setRollExporting(false);
     }
-  }, [buildMix, showToast, stopRoll]);
+  }, [buildMix, showToast, stopRoll, projectName, exactLoop, wav]);
 
   /** Selects a track; its sound is loaded into the editor so knobs and Library now change it. */
   const selectTrack = useCallback(
@@ -2678,14 +2755,14 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
 
   const pendingSnap = useRef<Snapshot | null>(null);
   useEffect(() => {
-    const snap = { recipe, macros, mod, trim, tracks, activeTrack };
+    const snap = { recipe, macros, mod, trim, tracks, activeTrack, bpm, beats, lengthMode, trimFade, loopRoll };
     pendingSnap.current = snap;
     const id = window.setTimeout(() => {
       pendingSnap.current = null;
       record(snap);
     }, HISTORY_SETTLE_MS);
     return () => window.clearTimeout(id);
-  }, [record, recipe, macros, mod, trim, tracks, activeTrack]);
+  }, [record, recipe, macros, mod, trim, tracks, activeTrack, bpm, beats, lengthMode, trimFade, loopRoll]);
 
   // A new click or key press starts a new step: settle whatever is still pending first, so two
   // quick actions stay two undo steps. A knob drag is one pointerdown, so it stays one step.
@@ -2707,19 +2784,26 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
   const restore = useCallback(
     (snap: Snapshot) => {
       const h = historyRef.current;
+      stopRoll();
+      setBpm(snap.bpm);
+      setBeats(snap.beats);
+      setLengthMode(snap.lengthMode);
+      setLoopRoll(snap.loopRoll);
+      setTrimFade(snap.trimFade);
       h.current = snap;
       h.key = snapshotKey(snap);
       activeTrackRef.current = snap.activeTrack;
       setActiveTrack(snap.activeTrack);
       recipeRef.current = snap.recipe;
       setRecipe(snap.recipe);
+      setActiveCategory(snap.recipe.category);
       applyMacros(snap.macros);
       applyMod(snap.mod);
       setTrim(snap.trim);
       setTracks(snap.tracks);
       syncHistory();
     },
-    [applyMacros, applyMod, setTrim, syncHistory],
+    [applyMacros, applyMod, setTrim, syncHistory, stopRoll],
   );
 
   /** Steps through history; a change made in the last moment is recorded first so it isn't lost. */
@@ -2730,7 +2814,8 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
         macros: macrosRef.current,
         mod: modRef.current,
         trim: trimRef.current,
-        tracks: rollState.current.tracks,
+        ...rollState.current,
+        trimFade: trimFadeRef.current,
         activeTrack: activeTrackRef.current,
       });
       const h = historyRef.current;
@@ -2748,6 +2833,52 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
   const undo = useCallback(() => stepHistory('undo'), [stepHistory]);
   const redo = useCallback(() => stepHistory('redo'), [stepHistory]);
   const favouriteCurrent = useCallback(() => toggleFavourite(recipeRef.current.id), [toggleFavourite]);
+
+  function serializeProject() {
+    return JSON.stringify({
+      version: 'PocketFoley/1', name: projectName, activeTrack, beats, bpm, lengthMode, loopRoll, trimFade, wav, exactLoop,
+      tracks: tracks.map(({ recipe: instrument, ...settings }) => ({ id: instrument.id, ...settings })),
+    });
+  }
+
+  function storeProject(file: boolean) {
+    try {
+      const text = serializeProject();
+      readProject(text);
+      if (!file) {
+        localStorage.setItem(PROJECT_KEY, text);
+        showToast('PROJECT SAVED · THIS BROWSER');
+        return;
+      }
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+      link.download = (projectName.replace(/[^\p{L}\p{N}_ -]/gu, '').trim() || 'Session') + '.pocketfoley.json';
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+    } catch { showToast('SAVE FAILED · CHECK STORAGE', 'error'); }
+  }
+
+  async function openProject(file?: File) {
+    try {
+      if (file && file.size > 65536) throw Error();
+      const text = file ? await file.text() : localStorage.getItem(PROJECT_KEY);
+      if (!text) return showToast('NO SAVED PROJECT', 'warn');
+      const loaded = readProject(text);
+      if (pendingSnap.current) record(pendingSnap.current);
+      pendingSnap.current = null;
+      record(loaded.snap);
+      restore(loaded.snap);
+      setWav(loaded.format);
+      setExactLoop(loaded.exactLoop);
+      setProjectName(loaded.name);
+      showToast('PROJECT LOADED');
+    } catch { showToast('CANNOT OPEN PROJECT', 'error'); }
+  }
+
+  function mixTrack(index: number, change: Partial<Pick<Track, 'gain' | 'pan' | 'solo' | 'muted'>>) {
+    setTracks(all => all.map((t, i) => i === index ? { ...t, ...change } : t));
+  }
+
 
   // Global hardware shortcuts.
   const actionsRef = useRef({ playNow, mutate, forge, toggleLive, toggleRoll, undo, redo, favouriteCurrent });
@@ -2768,6 +2899,7 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
         return;
       }
       if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target)) return;
+      if (e.code === 'Space' && e.target instanceof HTMLButtonElement) return;
       // Match the character too: "/" sits on different physical keys across keyboard layouts.
       if (e.key === '/') {
         e.preventDefault();
@@ -2803,7 +2935,7 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code !== 'Space') return;
-      if (!isTypingTarget(e.target)) e.preventDefault();
+      if (!isTypingTarget(e.target) && !(e.target instanceof HTMLButtonElement)) e.preventDefault();
       setKeyHeld(false);
     };
     const onBlur = () => setKeyHeld(false);
@@ -2837,7 +2969,7 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
     });
   }, [activeCategory, favourites, kindFilter, lengthFilter, query]);
   const displayedPresets = showAllPresets ? visiblePresets : visiblePresets.slice(0, 8);
-  const activeTracks = tracks.filter((t) => !t.muted && t.steps.slice(0, beats * t.div).some((cell) => cell.length > 0)).length;
+  const activeTracks = audible(tracks).filter((t) => t.steps.slice(0, beats * t.div).some((cell) => cell.length > 0)).length;
   const categoryCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const r of PRESETS_CATALOG) counts.set(r.category, (counts.get(r.category) ?? 0) + 1);
@@ -2934,6 +3066,59 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
             <ThemeToggle pref={themePref} onChange={setThemePref} />
           </div>
         </header>
+
+        <section className="pf-desk" aria-label="Session">
+          <div className="pf-strip">
+            <button aria-expanded={desk} onClick={() => setDesk(!desk)} className="pf-switch">
+              {desk ? '▾' : '▸'} Studio · Mixer
+            </button>
+            <span className="pf-clock">{activeTracks}/3 · {bpm} BPM · {(beats * 60 / bpm).toFixed(2)}s</span>
+            <button onClick={toggleRoll} aria-pressed={rollPlaying}>{rollPlaying ? '■ Stop mix' : '▶ Play mix'}</button>
+            <button onClick={forgeRoll} disabled={rollExporting || exporting || !activeTracks} className="pf-bounce">
+              {rollExporting ? 'Rendering…' : (exactLoop ? 'Loop WAV' : 'Mix WAV')} · {wav.bits}
+            </button>
+          </div>
+          {desk && <>
+            <div className="pf-strip">
+              <input aria-label="Project name" maxLength={48} value={projectName} placeholder="Project name" onChange={e => setProjectName(e.target.value)} />
+              <button onClick={() => storeProject(false)} title="Replace the single local save in this browser">Save here</button>
+              <button onClick={() => openProject()}>Recall</button>
+              <button onClick={() => storeProject(true)}>Save file</button>
+              <button onClick={() => projectInput.current?.click()}>Open file</button>
+              <input hidden ref={projectInput} type="file" accept=".json,application/json" onChange={e => {
+                const file = e.target.files?.[0];
+                if (file) void openProject(file);
+                e.target.value = '';
+              }} />
+            </div>
+            <p>One local save per browser. Save a file to keep more versions or move between devices.</p>
+            {tracks.map((t, i) => <div key={i} className="pf-channel" style={{ accentColor: TRACK_COLORS[i] }}>
+              <button className="truncate" aria-pressed={activeTrack === i} onClick={() => selectTrack(i)}>
+                <span style={{ color: TRACK_COLORS[i] }}>● </span>0{i + 1} {t.recipe.name}
+              </button>
+              <button aria-label={'Mute track ' + (i + 1)} aria-pressed={t.muted} onClick={() => toggleMute(i)}>Mute</button>
+              <button aria-label={'Solo track ' + (i + 1)} aria-pressed={t.solo} onClick={() => mixTrack(i, { solo: !t.solo })}>Solo</button>
+              <label>Level {Math.round(t.gain * 100)}%
+                <input aria-label={'Level track ' + (i + 1)} type="range" min="0" max="150" value={Math.round(t.gain * 100)}
+                  onChange={e => mixTrack(i, { gain: Number(e.target.value) / 100 })} />
+              </label>
+              <label>Pan {t.pan ? (t.pan < 0 ? 'L' : 'R') + Math.round(Math.abs(t.pan) * 100) : 'C'}
+                <input aria-label={'Pan track ' + (i + 1)} type="range" min="-100" max="100" value={Math.round(t.pan * 100)}
+                  onChange={e => mixTrack(i, { pan: Number(e.target.value) / 100 })} />
+              </label>
+              <button aria-label={'Reset mixer track ' + (i + 1)} onClick={() => mixTrack(i, { gain: 1, pan: 0, solo: false, muted: false })}>Reset</button>
+            </div>)}
+            <p>Mix changes apply on the next pass. Solo a track to export it separately.</p>
+            <div className="pf-strip">
+              <strong>48 kHz</strong>
+              <button aria-pressed={wav.bits === 24} onClick={() => setWav({ ...wav, bits: wav.bits === 16 ? 24 : 16 })}>{wav.bits}-bit</button>
+              <button onClick={() => setWav({ ...wav, channels: wav.channels === 1 ? 2 : 1 })}>{wav.channels === 2 ? 'Stereo' : 'Mono'}</button>
+              <button aria-pressed={wav.normalize} onClick={() => setWav({ ...wav, normalize: !wav.normalize })}>{wav.normalize ? 'Peak −1 dB' : 'Keep level'}</button>
+              <button aria-pressed={exactLoop} onClick={() => setExactLoop(!exactLoop)}>{exactLoop ? 'Exact loop' : 'Full tail'}</button>
+            </div>
+            <p>Full tail keeps the decay. Exact loop wraps it into the first beat of the mix. Format applies to all WAVs.</p>
+          </>}
+        </section>
 
         <main className="flex flex-col">
 
@@ -3136,7 +3321,7 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
                   <div className="absolute inset-x-4 bottom-3 z-20 flex items-center gap-2.5 rounded-full border border-[#F59E0B]/40 bg-display/90 px-3 py-1.5 font-mono text-[10.5px] text-[#F59E0B] backdrop-blur">
                     <Led hex={HEX.amber} on pulse size="md" />
                     <span>Rendering</span>
-                    <span className="text-[#F59E0B]/60">48kHz / 16-bit PCM</span>
+                    <span className="text-[#F59E0B]/60">48kHz / {wav.bits}-bit PCM</span>
                     <span className="ml-auto h-1 w-20 overflow-hidden rounded-full bg-[#F59E0B]/15">
                       <span className="block h-full w-full animate-pulse bg-[#F59E0B]/70" />
                     </span>
@@ -3299,7 +3484,7 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
                 />
                 <HardwareButton
                   label="Share link"
-                  title="Copy a link that opens this exact sound and pattern."
+                  title="Copy the selected patch and notes. For all tracks, trims and mix settings use Studio → Save file."
                   icon={<IconLink className="h-[18px] w-[18px]" />}
                   onClick={() => void share()}
                   ledHex={HEX.cobalt}
@@ -3308,7 +3493,7 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
                 <HardwareButton
                   label={exporting ? 'Rendering…' : 'Export .wav'}
                   keyHint="E"
-                  title="Download this sound as a WAV file, 48 kHz / 16-bit (E)"
+                  title={`Download this sound as a WAV file, 48 kHz / ${wav.bits}-bit (E)`}
                   icon={<IconForge className="h-[18px] w-[18px]" />}
                   onClick={() => void forge()}
                   ledHex={HEX.amber}
