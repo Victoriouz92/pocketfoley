@@ -3066,6 +3066,13 @@ function Studio({ initialRecipe }: { initialRecipe: SoundRecipe }) {
             <ThemeToggle pref={themePref} onChange={setThemePref} />
           </div>
         </header>
+        <section className="pf-editions" aria-label="PocketFoley editions">
+          <div><strong>Free demo</strong> · Sound designer &amp; patterns
+            <p>Studio adds 12 layers, video reference, audio import, stems and eight variations per sound.</p>
+          </div>
+          <a target="_blank" rel="noopener noreferrer" href="https://vvlabs.gumroad.com/l/pocketfoley">Studio · €2 ↗</a>
+          <a target="_blank" rel="noopener noreferrer" href="https://vvlabs.itch.io/pocketfoley">itch.io · $2 ↗</a>
+        </section>
 
         <section className="pf-desk" aria-label="Session">
           <div className="pf-strip">

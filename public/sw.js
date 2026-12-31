@@ -1,6 +1,6 @@
 // Only maintain this app's cache. Other apps may share the origin.
 const PREFIX = 'pocketfoley-v';
-const CACHE = PREFIX + '4';
+const CACHE = PREFIX + '5';
 const CORE = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', (event) => {

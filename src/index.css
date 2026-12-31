@@ -239,3 +239,10 @@ body {
   .pf-clock { text-align:center; }
   .pf-desk { padding:9px; }
 }
+
+.pf-editions{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin:0 0 16px;padding:14px 18px;background:#14191c;color:#fff4eb;border-radius:12px;border-left:5px solid #ff7b46;font-size:14px}
+.pf-editions div{flex:1 1 380px}.pf-editions strong{color:#ff915e}
+.pf-editions p{color:#d5dfe6;margin-top:3px;font-size:13px}
+.pf-editions a{font-weight:700;color:#101619;background:#ff8954;border-radius:6px;padding:9px 13px}
+.pf-editions a:last-child{color:#aeefdf;background:#243437}
+.pf-editions a:is(:hover,:focus-visible){text-decoration:underline}
